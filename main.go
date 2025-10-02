@@ -5,15 +5,13 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"strings"
 	"time"
 
-	// Kubernetes에서 Pod 정보를 가져오기 위한 패키지
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/watch"
-
-	// Kubernetes 클라이언트 라이브러리
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
@@ -21,40 +19,33 @@ import (
 	"k8s.io/client-go/util/homedir"
 )
 
-// 🏗️ 우리의 간단한 Watcher 구조체
-type SimpleWatcher struct {
-	// Kubernetes와 통신하는 클라이언트
-	client *kubernetes.Clientset
-
-	// Pod들을 저장할 간단한 맵 (Pod 이름 -> Pod 정보)
-	pods map[string]*corev1.Pod
+type MultiResourceWatcher struct {
+	client     *kubernetes.Clientset
+	pods       map[string]*corev1.Pod
+	services   map[string]*corev1.Service
+	nodes      map[string]*corev1.Node
+	namespaces map[string]*corev1.Namespace
 }
 
-// 🔧 Kubernetes 클라이언트 만들기 (함수명 변경으로 중복 해결)
 func newKubernetesClient() (*kubernetes.Clientset, error) {
 	var config *rest.Config
 	var err error
 
-	// 1️⃣ 먼저 클러스터 내부에서 실행되는지 확인 (Pod 안에서 실행될 때)
 	config, err = rest.InClusterConfig()
 	if err != nil {
-		// 2️⃣ 로컬 컴퓨터에서 실행될 때는 ~/.kube/config 파일 사용
 		home := homedir.HomeDir()
 		kubeconfig := filepath.Join(home, ".kube", "config")
-
 		config, err = clientcmd.BuildConfigFromFlags("", kubeconfig)
 		if err != nil {
 			return nil, fmt.Errorf("kubernetes 설정을 찾을 수 없습니다: %v", err)
 		}
 	}
 
-	// 3️⃣ 클라이언트 생성
 	client, err := kubernetes.NewForConfig(config)
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes 클라이언트 생성 실패: %v", err)
 	}
 
-	// 4️⃣ 연결 테스트
 	_, err = client.CoreV1().Namespaces().List(context.TODO(), metav1.ListOptions{Limit: 1})
 	if err != nil {
 		return nil, fmt.Errorf("kubernetes 서버 연결 실패: %v", err)
@@ -64,97 +55,134 @@ func newKubernetesClient() (*kubernetes.Clientset, error) {
 	return client, nil
 }
 
-// 🆕 새로운 Watcher 만들기
-func NewSimpleWatcher() (*SimpleWatcher, error) {
+func NewMultiResourceWatcher() (*MultiResourceWatcher, error) {
 	client, err := newKubernetesClient()
 	if err != nil {
 		return nil, err
 	}
 
-	return &SimpleWatcher{
-		client: client,
-		pods:   make(map[string]*corev1.Pod),
+	return &MultiResourceWatcher{
+		client:     client,
+		pods:       make(map[string]*corev1.Pod),
+		services:   make(map[string]*corev1.Service),
+		nodes:      make(map[string]*corev1.Node),
+		namespaces: make(map[string]*corev1.Namespace),
 	}, nil
 }
 
-// 📊 Pod가 새로 만들어졌을 때 실행되는 함수
-func (w *SimpleWatcher) onPodAdded(obj interface{}) {
-	// Kubernetes에서 받은 정보를 Pod 타입으로 변환
+// Pod 이벤트 핸들러
+func (w *MultiResourceWatcher) onPodAdded(obj interface{}) {
 	pod := obj.(*corev1.Pod)
-
-	// Pod를 우리 맵에 저장 (키: namespace/이름)
 	key := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	w.pods[key] = pod
 
-	// 콘솔에 출력
-	fmt.Printf("🆕 새 Pod 발견! %s (상태: %s)\n", key, pod.Status.Phase)
-
-	// Pod의 기본 정보 출력
-	w.printPodInfo(pod)
+	fmt.Printf("[Pod 생성] %s\n", key)
+	fmt.Printf("  상태: %s | IP: %s | 노드: %s\n", pod.Status.Phase, pod.Status.PodIP, pod.Spec.NodeName)
 }
 
-// 🔄 Pod가 업데이트될 때 실행되는 함수
-func (w *SimpleWatcher) onPodUpdated(oldObj, newObj interface{}) {
-	// 새로운 Pod 정보
+func (w *MultiResourceWatcher) onPodUpdated(oldObj, newObj interface{}) {
 	newPod := newObj.(*corev1.Pod)
 	oldPod := oldObj.(*corev1.Pod)
-
-	// Pod를 우리 맵에서 업데이트
 	key := fmt.Sprintf("%s/%s", newPod.Namespace, newPod.Name)
 	w.pods[key] = newPod
 
-	// 상태가 바뀌었을 때만 출력 (너무 많은 업데이트 방지)
 	if oldPod.Status.Phase != newPod.Status.Phase {
-		fmt.Printf("🔄 Pod 상태 변경! %s (%s -> %s)\n",
-			key, oldPod.Status.Phase, newPod.Status.Phase)
+		fmt.Printf("[Pod 상태변경] %s: %s -> %s\n", key, oldPod.Status.Phase, newPod.Status.Phase)
 	}
 }
 
-// ❌ Pod가 삭제될 때 실행되는 함수
-func (w *SimpleWatcher) onPodDeleted(obj interface{}) {
+func (w *MultiResourceWatcher) onPodDeleted(obj interface{}) {
 	pod := obj.(*corev1.Pod)
-
-	// Pod를 우리 맵에서 제거
 	key := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	delete(w.pods, key)
-
-	fmt.Printf("❌ Pod 삭제됨! %s\n", key)
+	fmt.Printf("[Pod 삭제] %s\n", key)
 }
 
-// 📄 Pod 정보를 이쁘게 출력하는 함수
-func (w *SimpleWatcher) printPodInfo(pod *corev1.Pod) {
-	fmt.Printf("   📋 정보:\n")
-	fmt.Printf("      네임스페이스: %s\n", pod.Namespace)
-	fmt.Printf("      IP 주소: %s\n", pod.Status.PodIP)
-	fmt.Printf("      실행 노드: %s\n", pod.Spec.NodeName)
+// Service 이벤트 핸들러
+func (w *MultiResourceWatcher) onServiceAdded(obj interface{}) {
+	svc := obj.(*corev1.Service)
+	key := fmt.Sprintf("%s/%s", svc.Namespace, svc.Name)
+	w.services[key] = svc
 
-	// Pod 안의 컨테이너들 출력
-	fmt.Printf("      컨테이너들: ")
-	for i, container := range pod.Spec.Containers {
-		if i > 0 {
-			fmt.Printf(", ")
-		}
-		fmt.Printf("%s", container.Name)
+	ports := []string{}
+	for _, port := range svc.Spec.Ports {
+		ports = append(ports, fmt.Sprintf("%d:%d", port.Port, port.TargetPort.IntVal))
 	}
-	fmt.Printf("\n")
 
-	// Pod의 라벨들 출력 (있으면)
-	if len(pod.Labels) > 0 {
-		fmt.Printf("      라벨들: ")
-		for key, value := range pod.Labels {
-			fmt.Printf("%s=%s ", key, value)
-		}
-		fmt.Printf("\n")
-	}
-	fmt.Printf("\n")
+	fmt.Printf("[Service 생성] %s\n", key)
+	fmt.Printf("  타입: %s | ClusterIP: %s | Ports: %s\n",
+		svc.Spec.Type, svc.Spec.ClusterIP, strings.Join(ports, ", "))
 }
 
-// 🚀 Watcher 시작하기
-func (w *SimpleWatcher) Start() error {
-	fmt.Println("🔍 Pod Watcher 시작합니다...")
+func (w *MultiResourceWatcher) onServiceUpdated(oldObj, newObj interface{}) {
+	newSvc := newObj.(*corev1.Service)
+	key := fmt.Sprintf("%s/%s", newSvc.Namespace, newSvc.Name)
+	w.services[key] = newSvc
+	fmt.Printf("[Service 업데이트] %s\n", key)
+}
 
-	// 안전한 ListWatcher 생성
-	listWatcher := &cache.ListWatch{
+func (w *MultiResourceWatcher) onServiceDeleted(obj interface{}) {
+	svc := obj.(*corev1.Service)
+	key := fmt.Sprintf("%s/%s", svc.Namespace, svc.Name)
+	delete(w.services, key)
+	fmt.Printf("[Service 삭제] %s\n", key)
+}
+
+// Node 이벤트 핸들러
+func (w *MultiResourceWatcher) onNodeAdded(obj interface{}) {
+	node := obj.(*corev1.Node)
+	w.nodes[node.Name] = node
+
+	ready := "NotReady"
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady && condition.Status == corev1.ConditionTrue {
+			ready = "Ready"
+			break
+		}
+	}
+
+	fmt.Printf("[Node 추가] %s\n", node.Name)
+	fmt.Printf("  상태: %s | OS: %s | Kernel: %s\n",
+		ready, node.Status.NodeInfo.OSImage, node.Status.NodeInfo.KernelVersion)
+}
+
+func (w *MultiResourceWatcher) onNodeUpdated(oldObj, newObj interface{}) {
+	newNode := newObj.(*corev1.Node)
+	w.nodes[newNode.Name] = newNode
+}
+
+func (w *MultiResourceWatcher) onNodeDeleted(obj interface{}) {
+	node := obj.(*corev1.Node)
+	delete(w.nodes, node.Name)
+	fmt.Printf("[Node 제거] %s\n", node.Name)
+}
+
+// Namespace 이벤트 핸들러
+func (w *MultiResourceWatcher) onNamespaceAdded(obj interface{}) {
+	ns := obj.(*corev1.Namespace)
+	w.namespaces[ns.Name] = ns
+	fmt.Printf("[Namespace 생성] %s (상태: %s)\n", ns.Name, ns.Status.Phase)
+}
+
+func (w *MultiResourceWatcher) onNamespaceUpdated(oldObj, newObj interface{}) {
+	newNs := newObj.(*corev1.Namespace)
+	w.namespaces[newNs.Name] = newNs
+}
+
+func (w *MultiResourceWatcher) onNamespaceDeleted(obj interface{}) {
+	ns := obj.(*corev1.Namespace)
+	delete(w.namespaces, ns.Name)
+	fmt.Printf("[Namespace 삭제] %s\n", ns.Name)
+}
+
+func (w *MultiResourceWatcher) Start() error {
+	fmt.Println("🔍 Multi-Resource Watcher 시작...")
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+
+	// Pod Watcher
+	podLW := &cache.ListWatch{
 		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 			return w.client.CoreV1().Pods(metav1.NamespaceAll).List(context.TODO(), options)
 		},
@@ -162,92 +190,117 @@ func (w *SimpleWatcher) Start() error {
 			return w.client.CoreV1().Pods(metav1.NamespaceAll).Watch(context.TODO(), options)
 		},
 	}
-
-	// 2️⃣ 실제로 Pod 변화를 감시하는 Informer 만들기
-	_, controller := cache.NewInformer(
-		listWatcher,    // 위에서 만든 ListWatcher
-		&corev1.Pod{},  // Pod 타입
-		time.Second*30, // 30초마다 전체 목록 다시 확인
+	_, podCtrl := cache.NewInformer(podLW, &corev1.Pod{}, time.Second*30,
 		cache.ResourceEventHandlerFuncs{
-			// 이벤트가 발생했을 때 실행할 함수들
-			AddFunc:    w.onPodAdded,   // Pod 추가
-			UpdateFunc: w.onPodUpdated, // Pod 업데이트
-			DeleteFunc: w.onPodDeleted, // Pod 삭제
+			AddFunc: w.onPodAdded, UpdateFunc: w.onPodUpdated, DeleteFunc: w.onPodDeleted,
+		})
+	go podCtrl.Run(stopCh)
+
+	// Service Watcher
+	svcLW := &cache.ListWatch{
+		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+			return w.client.CoreV1().Services(metav1.NamespaceAll).List(context.TODO(), options)
 		},
-	)
+		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			return w.client.CoreV1().Services(metav1.NamespaceAll).Watch(context.TODO(), options)
+		},
+	}
+	_, svcCtrl := cache.NewInformer(svcLW, &corev1.Service{}, time.Second*30,
+		cache.ResourceEventHandlerFuncs{
+			AddFunc: w.onServiceAdded, UpdateFunc: w.onServiceUpdated, DeleteFunc: w.onServiceDeleted,
+		})
+	go svcCtrl.Run(stopCh)
 
-	// 3️⃣ Controller 시작 (백그라운드에서 계속 실행)
-	stopCh := make(chan struct{})
-	defer close(stopCh)
+	// Node Watcher
+	nodeLW := &cache.ListWatch{
+		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+			return w.client.CoreV1().Nodes().List(context.TODO(), options)
+		},
+		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			return w.client.CoreV1().Nodes().Watch(context.TODO(), options)
+		},
+	}
+	_, nodeCtrl := cache.NewInformer(nodeLW, &corev1.Node{}, time.Second*30,
+		cache.ResourceEventHandlerFuncs{
+			AddFunc: w.onNodeAdded, UpdateFunc: w.onNodeUpdated, DeleteFunc: w.onNodeDeleted,
+		})
+	go nodeCtrl.Run(stopCh)
 
-	go controller.Run(stopCh)
+	// Namespace Watcher
+	nsLW := &cache.ListWatch{
+		ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
+			return w.client.CoreV1().Namespaces().List(context.TODO(), options)
+		},
+		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
+			return w.client.CoreV1().Namespaces().Watch(context.TODO(), options)
+		},
+	}
+	_, nsCtrl := cache.NewInformer(nsLW, &corev1.Namespace{}, time.Second*30,
+		cache.ResourceEventHandlerFuncs{
+			AddFunc: w.onNamespaceAdded, UpdateFunc: w.onNamespaceUpdated, DeleteFunc: w.onNamespaceDeleted,
+		})
+	go nsCtrl.Run(stopCh)
 
-	fmt.Println("✅ Watcher가 실행 중입니다. Pod 변화를 감시하고 있어요!")
-	fmt.Println("   Ctrl+C를 눌러서 종료하세요.")
+	fmt.Println("✅ 모든 리소스 감시 시작!")
+	fmt.Println("   - Pod, Service, Node, Namespace 실시간 추적")
+	fmt.Println("   - Ctrl+C로 종료")
 
-	// 주기적 상태 출력을 위한 고루틴 시작
 	go func() {
-		ticker := time.NewTicker(30 * time.Second)
+		ticker := time.NewTicker(60 * time.Second)
 		defer ticker.Stop()
-
 		for {
 			select {
 			case <-ticker.C:
-				w.printCurrentStatus()
+				w.printStatus()
 			case <-stopCh:
 				return
 			}
 		}
 	}()
 
-	// 무한 루프로 계속 실행
 	for {
 		time.Sleep(time.Second)
 	}
 }
 
-// 📊 현재 상태 출력하기
-func (w *SimpleWatcher) printCurrentStatus() {
-	fmt.Printf("\n📊 현재 상태 (%s)\n", time.Now().Format("15:04:05"))
-	fmt.Printf("================================\n")
-	fmt.Printf("총 Pod 개수: %d개\n", len(w.pods))
+func (w *MultiResourceWatcher) printStatus() {
+	fmt.Printf("\n%s\n", strings.Repeat("=", 60))
+	fmt.Printf("📊 클러스터 현황 (%s)\n", time.Now().Format("15:04:05"))
+	fmt.Printf("%s\n", strings.Repeat("=", 60))
+	fmt.Printf("총 리소스: Pod %d | Service %d | Node %d | Namespace %d\n",
+		len(w.pods), len(w.services), len(w.nodes), len(w.namespaces))
 
-	// 네임스페이스별로 Pod 개수 세기
-	namespaceCount := make(map[string]int)
-	statusCount := make(map[string]int)
+	if len(w.pods) > 0 {
+		nsCount := make(map[string]int)
+		statusCount := make(map[string]int)
+		for _, pod := range w.pods {
+			nsCount[pod.Namespace]++
+			statusCount[string(pod.Status.Phase)]++
+		}
 
-	for _, pod := range w.pods {
-		namespaceCount[pod.Namespace]++
-		statusCount[string(pod.Status.Phase)]++
+		fmt.Printf("\nNamespace별 Pod:\n")
+		for ns, count := range nsCount {
+			fmt.Printf("  %s: %d개\n", ns, count)
+		}
+
+		fmt.Printf("\nPod 상태:\n")
+		for status, count := range statusCount {
+			fmt.Printf("  %s: %d개\n", status, count)
+		}
 	}
-
-	// 네임스페이스별 출력
-	fmt.Printf("\n📁 네임스페이스별 Pod:\n")
-	for namespace, count := range namespaceCount {
-		fmt.Printf("   %s: %d개\n", namespace, count)
-	}
-
-	// 상태별 출력
-	fmt.Printf("\n📈 상태별 Pod:\n")
-	for status, count := range statusCount {
-		fmt.Printf("   %s: %d개\n", status, count)
-	}
-	fmt.Printf("\n")
+	fmt.Printf("%s\n\n", strings.Repeat("=", 60))
 }
 
-// 🌟 메인 함수
 func main() {
-	fmt.Println("🚀 간단한 Kubernetes Pod Watcher")
-	fmt.Println("================================")
+	fmt.Println("🚀 Kubernetes Multi-Resource Watcher")
+	fmt.Println("====================================")
 
-	// 1️⃣ Watcher 만들기
-	watcher, err := NewSimpleWatcher()
+	watcher, err := NewMultiResourceWatcher()
 	if err != nil {
-		log.Fatal("❌ Watcher 생성 실패:", err)
+		log.Fatal("Watcher 생성 실패:", err)
 	}
 
-	// 2️⃣ Watcher 시작 (여기서 프로그램이 계속 실행됨)
 	if err := watcher.Start(); err != nil {
-		log.Fatal("❌ Watcher 시작 실패:", err)
+		log.Fatal("Watcher 시작 실패:", err)
 	}
 }
